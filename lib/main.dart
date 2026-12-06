@@ -5,7 +5,6 @@ import 'dart:isolate';
 import 'dart:math' as math;
 import 'dart:typed_data';
 import 'dart:ui' as ui;
-
 import 'package:android_intent_plus/android_intent.dart';
 import 'package:android_intent_plus/flag.dart';
 import 'package:flutter/material.dart';
@@ -17,7 +16,7 @@ import 'package:path_provider/path_provider.dart';
 import 'package:share_plus/share_plus.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:intl/date_symbol_data_local.dart';
-import 'package:intl/intl.dart';
+import 'package:intl/intl.dart' hide TextDirection;
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
@@ -27,7 +26,6 @@ Future<void> main() async {
 
 class MyApp extends StatelessWidget {
   const MyApp({super.key});
-
   @override
   Widget build(BuildContext context) {
     return MaterialApp(
@@ -60,7 +58,6 @@ class WmData {
 
 class HomePage extends StatefulWidget {
   const HomePage({super.key});
-
   @override
   State<HomePage> createState() => _HomePageState();
 }
@@ -121,10 +118,8 @@ class _HomePageState extends State<HomePage> {
   final _addressCtrl = TextEditingController();
   final _badgeCtrl = TextEditingController(text: 'Dokumentasi Kegiatan');
   final _wm = WmData();
-
   SharedPreferences? _prefs;
   String _savedTitle = _defaultTitle;
-
   List<File> _photos = [];
   int _index = 0;
   int _progress = 0;
@@ -134,15 +129,12 @@ class _HomePageState extends State<HomePage> {
   File? get _photo => _photos.isEmpty ? null : _photos[_index];
   double? _lat;
   double? _lng;
-
   bool _autoTime = true;
   DateTime _now = DateTime.now();
   DateTime _manualTime = DateTime.now();
   Timer? _ticker;
-
   bool _loadingLoc = false;
   bool _saving = false;
-
   DateTime get _shownTime => _autoTime ? _now : _manualTime;
 
   @override
@@ -166,7 +158,6 @@ class _HomePageState extends State<HomePage> {
   }
 
   // ---------- Penyimpanan pengaturan ----------
-
   Future<void> _loadSettings() async {
     try {
       final p = await SharedPreferences.getInstance();
@@ -242,7 +233,6 @@ class _HomePageState extends State<HomePage> {
   }
 
   // ---------- Foto & logo ----------
-
   Future<void> _pickPhoto() async {
     try {
       final xs = await _picker.pickMultiImage();
@@ -340,7 +330,6 @@ class _HomePageState extends State<HomePage> {
         }
         return null;
       }
-
       final parts = <String?>[
         pick(['village', 'suburb', 'neighbourhood', 'hamlet']),
         pick(['municipality', 'city_district', 'town']),
@@ -829,10 +818,8 @@ class _HomePageState extends State<HomePage> {
 /// Dipakai untuk pratinjau DAN hasil akhir, jadi tampilannya selalu sama.
 class WatermarkPainter extends CustomPainter {
   WatermarkPainter({required this.photo, required this.d});
-
   final ui.Image? photo;
   final WmData d;
-
   @override
   void paint(Canvas canvas, Size size) {
     final p = photo;
@@ -846,7 +833,6 @@ class WatermarkPainter extends CustomPainter {
     }
     drawWatermark(canvas, size, d);
   }
-
   @override
   bool shouldRepaint(covariant WatermarkPainter oldDelegate) => true;
 }
@@ -857,7 +843,7 @@ const _navy = Color(0xFF0D2B5E);
 TextPainter _tp(String text, TextStyle style, double maxWidth, {int? maxLines}) {
   final p = TextPainter(
     text: TextSpan(text: text, style: style),
-    textDirection: TextDirection.ltr,
+    textDirection: ui.TextDirection.ltr,
     maxLines: maxLines,
     ellipsis: maxLines != null ? '...' : null,
   );
@@ -872,7 +858,6 @@ void drawWatermark(Canvas canvas, Size size, WmData d) {
   final marginX = 14 * u;
   final marginBottom = math.max(18 * u, size.height * 0.05);
   final maxW = math.min(size.width - 2 * marginX, 372 * u);
-
   TextStyle st(double fs,
           {bool bold = false, Color color = Colors.white, bool shadow = true}) =>
       TextStyle(
@@ -884,7 +869,6 @@ void drawWatermark(Canvas canvas, Size size, WmData d) {
             ? [Shadow(blurRadius: 3 * u, color: Colors.black87, offset: Offset(0, u))]
             : null,
       );
-
   final logo = d.showLogo ? d.logo : null;
   final title = d.title.trim();
   final showTitle = d.showTitle && title.isNotEmpty;
@@ -894,15 +878,12 @@ void drawWatermark(Canvas canvas, Size size, WmData d) {
   final showAddr = d.showAddress && d.address.trim().isNotEmpty;
   final showCoords = d.showCoords && d.coords.isNotEmpty;
   final showTextBlock = showDate || showAddr || showCoords;
-
   // Teks pojok kiri atas
   if (d.showBadge && d.badge.trim().isNotEmpty) {
     final t = _tp(d.badge.trim(), st(13, bold: true), maxW);
     t.paint(canvas, Offset(marginX, math.max(14 * u, size.height * 0.03)));
   }
-
   var bottom = size.height - marginBottom;
-
   // Blok teks (tanggal, alamat, koordinat) dengan garis kuning di kiri
   if (showTextBlock) {
     final barW = 3 * u;
@@ -923,13 +904,11 @@ void drawWatermark(Canvas canvas, Size size, WmData d) {
     }
     bottom = top - 8 * u;
   }
-
   // Baris atas: logo + kotak (judul kuning + jam)
   if (logo != null || showBox) {
     final logoH = logo != null ? 42 * u * d.logoScale : 0.0;
     final logoW = logo != null ? logoH * logo.width / logo.height : 0.0;
     final logoGap = (logo != null && showBox) ? 8 * u : 0.0;
-
     final pad = 3 * u;
     TextPainter? titleTp;
     TextPainter? timeTp;
@@ -952,11 +931,9 @@ void drawWatermark(Canvas canvas, Size size, WmData d) {
       boxW = titleBoxW + timeW + 2 * pad;
       boxH = innerH + 2 * pad;
     }
-
     final rowH = math.max(logoH, boxH);
     final rowTop = bottom - rowH;
     var x = marginX;
-
     if (logo != null) {
       canvas.drawImageRect(
         logo,
@@ -966,7 +943,6 @@ void drawWatermark(Canvas canvas, Size size, WmData d) {
       );
       x += logoW + logoGap;
     }
-
     if (showBox) {
       final boxTop = rowTop + (rowH - boxH) / 2;
       canvas.drawRRect(
@@ -991,18 +967,14 @@ void drawWatermark(Canvas canvas, Size size, WmData d) {
   }
 }
 
-
 /// Daftar hasil foto (tampil di dalam aplikasi, tanpa membuka galeri HP).
 class ResultsPage extends StatelessWidget {
   const ResultsPage(
       {super.key, required this.paths, required this.onOpenGallery});
-
   final List<String> paths;
   final VoidCallback onOpenGallery;
-
   Future<void> _shareAll() => SharePlus.instance.share(ShareParams(
       files: paths.map((e) => XFile(e, mimeType: 'image/png')).toList()));
-
   @override
   Widget build(BuildContext context) {
     return Scaffold(
@@ -1046,10 +1018,8 @@ class ResultsPage extends StatelessWidget {
 /// Penampil foto layar penuh: geser kiri/kanan, cubit untuk zoom.
 class ViewerPage extends StatefulWidget {
   const ViewerPage({super.key, required this.paths, required this.index});
-
   final List<String> paths;
   final int index;
-
   @override
   State<ViewerPage> createState() => _ViewerPageState();
 }
@@ -1057,7 +1027,6 @@ class ViewerPage extends StatefulWidget {
 class _ViewerPageState extends State<ViewerPage> {
   late final PageController _pc = PageController(initialPage: widget.index);
   late int _i = widget.index;
-
   @override
   void dispose() {
     _pc.dispose();
