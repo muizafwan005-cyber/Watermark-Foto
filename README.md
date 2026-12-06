@@ -24,3 +24,9 @@ Tap thumbnail untuk melihat pratinjau tiap foto. Tombol "Simpan semua" memproses
 ## Lihat galeri & bagikan
 - **Lihat galeri**: membuka aplikasi galeri HP.
 - **Bagikan**: membuat hasil watermark (semua foto yang dipilih) lalu membuka menu bagikan HP (WhatsApp, Telegram, email, dll.). Foto tidak otomatis masuk galeri kecuali Anda menekan Simpan.
+
+## Pembaruan v1.7
+- **Judul bisa disimpan**: ubah judul (mis. PATROLI), tekan **Simpan judul**. Saat aplikasi dibuka lagi, judul tetap PATROLI. Pilihan chip, teks pojok, dan logo juga ikut diingat.
+- **Banyak foto lebih stabil**: foto diproses satu per satu tanpa lewat layar, hasil dikecilkan otomatis (maks 2560 px) agar memori HP aman. Bila ada satu foto gagal, foto lain tetap tersimpan dan jumlah yang gagal ditampilkan.
+- **Watermark konsisten ala Timemark**: ukuran mengikuti sisi terpendek foto dan lebar kotak dibatasi, sehingga potret dan lanskap sama besar. Jarak dari bawah dibuat lebih tinggi untuk potret.
+- Hasil disimpan sebagai JPEG (lebih kecil dari PNG).
