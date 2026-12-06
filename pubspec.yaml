@@ -1,7 +1,7 @@
 name: watermark_foto
 description: Tambah watermark jam dan lokasi ke foto dari galeri.
 publish_to: 'none'
-version: 1.6.0+6
+version: 1.7.0+7
 
 environment:
   sdk: '>=3.3.0 <4.0.0'
@@ -16,6 +16,8 @@ dependencies:
   share_plus: ^11.0.0
   path_provider: ^2.1.5
   android_intent_plus: ^6.0.0
+  shared_preferences: ^2.3.0
+  image: ^4.2.0
 
 flutter:
   uses-material-design: true
