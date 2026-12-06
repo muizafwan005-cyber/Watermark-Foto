@@ -1,17 +1,21 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:isolate';
+import 'dart:math' as math;
+import 'dart:typed_data';
 import 'dart:ui' as ui;
 
 import 'package:android_intent_plus/android_intent.dart';
 import 'package:android_intent_plus/flag.dart';
 import 'package:flutter/material.dart';
-import 'package:flutter/rendering.dart';
 import 'package:gal/gal.dart';
 import 'package:geolocator/geolocator.dart';
+import 'package:image/image.dart' as img;
 import 'package:image_picker/image_picker.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:share_plus/share_plus.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 import 'package:intl/date_symbol_data_local.dart';
 import 'package:intl/intl.dart';
 
@@ -43,7 +47,7 @@ class WmData {
   String address = '';
   String coords = '';
   String badge = '';
-  File? logo;
+  ui.Image? logo;
   double logoScale = 1.0;
   bool showTitle = true;
   bool showTime = true;
@@ -61,18 +65,72 @@ class HomePage extends StatefulWidget {
   State<HomePage> createState() => _HomePageState();
 }
 
+const _defaultTitle = 'Perjalanan Dinas';
+const _maxSide = 2560; // sisi terpanjang hasil (aman untuk memori HP)
+
+/// Muat gambar ke ui.Image, otomatis dikecilkan bila sisi terpanjang > maxSide.
+Future<ui.Image> loadUiImage(File f, int maxSide) async {
+  final bytes = await f.readAsBytes();
+  final buffer = await ui.ImmutableBuffer.fromUint8List(bytes);
+  try {
+    final desc = await ui.ImageDescriptor.encoded(buffer);
+    try {
+      int? tw;
+      int? th;
+      if (desc.width >= desc.height) {
+        if (desc.width > maxSide) tw = maxSide;
+      } else {
+        if (desc.height > maxSide) th = maxSide;
+      }
+      final codec = await desc.instantiateCodec(targetWidth: tw, targetHeight: th);
+      try {
+        final frame = await codec.getNextFrame();
+        return frame.image;
+      } finally {
+        codec.dispose();
+      }
+    } finally {
+      desc.dispose();
+    }
+  } finally {
+    buffer.dispose();
+  }
+}
+
+Uint8List _encodeJpg(Map<String, Object> m) {
+  final raw = m['bytes'] as Uint8List;
+  final im = img.Image.fromBytes(
+    width: m['w'] as int,
+    height: m['h'] as int,
+    bytes: raw.buffer,
+    bytesOffset: raw.offsetInBytes,
+    numChannels: 4,
+  );
+  return Uint8List.fromList(img.encodeJpg(im, quality: 92));
+}
+
+/// Encode JPEG di isolate terpisah supaya UI tidak macet.
+Future<Uint8List> _encodeInIsolate(Uint8List raw, int w, int h) {
+  final args = <String, Object>{'w': w, 'h': h, 'bytes': raw};
+  return Isolate.run(() => _encodeJpg(args));
+}
+
 class _HomePageState extends State<HomePage> {
   final _picker = ImagePicker();
-  final _boundaryKey = GlobalKey();
-  final _titleCtrl = TextEditingController(text: 'Perjalanan Dinas');
+  final _titleCtrl = TextEditingController(text: _defaultTitle);
   final _addressCtrl = TextEditingController();
   final _badgeCtrl = TextEditingController(text: 'Dokumentasi Kegiatan');
   final _wm = WmData();
+
+  SharedPreferences? _prefs;
+  String _savedTitle = _defaultTitle;
 
   List<File> _photos = [];
   int _index = 0;
   int _progress = 0;
   List<String> _results = [];
+  ui.Image? _preview;
+  int _previewToken = 0;
   File? get _photo => _photos.isEmpty ? null : _photos[_index];
   double? _lat;
   double? _lng;
@@ -90,6 +148,7 @@ class _HomePageState extends State<HomePage> {
   @override
   void initState() {
     super.initState();
+    _loadSettings();
     _ticker = Timer.periodic(const Duration(seconds: 1), (_) {
       if (_autoTime && !_saving && mounted) setState(() => _now = DateTime.now());
     });
@@ -101,30 +160,164 @@ class _HomePageState extends State<HomePage> {
     _titleCtrl.dispose();
     _addressCtrl.dispose();
     _badgeCtrl.dispose();
+    _preview?.dispose();
+    _wm.logo?.dispose();
     super.dispose();
   }
 
-  void _toast(String msg) {
-    ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(msg)));
+  // ---------- Penyimpanan pengaturan ----------
+
+  Future<void> _loadSettings() async {
+    try {
+      final p = await SharedPreferences.getInstance();
+      _prefs = p;
+      final title = p.getString('title') ?? _defaultTitle;
+      ui.Image? logo;
+      final logoPath = p.getString('logoPath');
+      if (logoPath != null && File(logoPath).existsSync()) {
+        try {
+          logo = await loadUiImage(File(logoPath), 800);
+        } catch (_) {}
+      }
+      if (!mounted) return;
+      setState(() {
+        _savedTitle = title;
+        _titleCtrl.text = title;
+        _badgeCtrl.text = p.getString('badge') ?? _badgeCtrl.text;
+        _wm
+          ..showTitle = p.getBool('showTitle') ?? _wm.showTitle
+          ..showTime = p.getBool('showTime') ?? _wm.showTime
+          ..showDate = p.getBool('showDate') ?? _wm.showDate
+          ..showAddress = p.getBool('showAddress') ?? _wm.showAddress
+          ..showCoords = p.getBool('showCoords') ?? _wm.showCoords
+          ..showLogo = p.getBool('showLogo') ?? _wm.showLogo
+          ..showBadge = p.getBool('showBadge') ?? _wm.showBadge
+          ..logoScale = p.getDouble('logoScale') ?? _wm.logoScale
+          ..logo = logo;
+      });
+    } catch (_) {
+      // gagal baca pengaturan: pakai default
+    }
   }
 
-  Future<void> _pickPhoto() async {
-    final xs = await _picker.pickMultiImage();
-    if (xs.isEmpty) return;
+  /// Simpan pengaturan tampilan (selain judul, judul punya tombol sendiri).
+  Future<void> _persist() async {
+    final p = _prefs;
+    if (p == null) return;
+    await p.setString('badge', _badgeCtrl.text);
+    await p.setBool('showTitle', _wm.showTitle);
+    await p.setBool('showTime', _wm.showTime);
+    await p.setBool('showDate', _wm.showDate);
+    await p.setBool('showAddress', _wm.showAddress);
+    await p.setBool('showCoords', _wm.showCoords);
+    await p.setBool('showLogo', _wm.showLogo);
+    await p.setBool('showBadge', _wm.showBadge);
+    await p.setDouble('logoScale', _wm.logoScale);
+  }
+
+  Future<void> _saveTitle() async {
+    final t = _titleCtrl.text.trim();
+    if (t.isEmpty) {
+      _toast('Judul tidak boleh kosong');
+      return;
+    }
+    final p = _prefs ?? await SharedPreferences.getInstance();
+    _prefs = p;
+    await p.setString('title', t);
+    await _persist();
+    if (!mounted) return;
     setState(() {
-      _photos = xs.map((x) => File(x.path)).toList();
-      _index = 0;
+      _savedTitle = t;
+      _titleCtrl.text = t;
     });
-    if (_addressCtrl.text.trim().isEmpty) _fetchLocation();
+    FocusScope.of(context).unfocus();
+    _toast('Judul "$t" tersimpan. Akan dipakai saat aplikasi dibuka lagi.');
+  }
+
+  void _toast(String msg) {
+    if (!mounted) return;
+    ScaffoldMessenger.of(context)
+      ..hideCurrentSnackBar()
+      ..showSnackBar(SnackBar(content: Text(msg)));
+  }
+
+  // ---------- Foto & logo ----------
+
+  Future<void> _pickPhoto() async {
+    try {
+      final xs = await _picker.pickMultiImage();
+      if (xs.isEmpty) return;
+      setState(() {
+        _photos = xs.map((x) => File(x.path)).toList();
+        _index = 0;
+      });
+      _loadPreview();
+      if (_addressCtrl.text.trim().isEmpty) _fetchLocation();
+    } catch (e) {
+      _toast('Gagal memilih foto: $e');
+    }
+  }
+
+  Future<void> _loadPreview() async {
+    final f = _photo;
+    final token = ++_previewToken;
+    if (f == null) return;
+    try {
+      final im = await loadUiImage(f, 1280);
+      if (!mounted || token != _previewToken) {
+        im.dispose();
+        return;
+      }
+      final old = _preview;
+      setState(() => _preview = im);
+      // beri waktu 1 frame sebelum membuang gambar lama
+      Future.delayed(const Duration(milliseconds: 300), () => old?.dispose());
+    } catch (e) {
+      _toast('Foto tidak bisa ditampilkan: $e');
+    }
+  }
+
+  void _selectIndex(int i) {
+    setState(() => _index = i);
+    _loadPreview();
   }
 
   Future<void> _pickLogo() async {
-    final x = await _picker.pickImage(source: ImageSource.gallery);
-    if (x == null) return;
-    setState(() {
-      _wm.logo = File(x.path);
-      _wm.showLogo = true;
-    });
+    try {
+      final x = await _picker.pickImage(source: ImageSource.gallery);
+      if (x == null) return;
+      // salin ke penyimpanan aplikasi supaya tetap ada setelah aplikasi ditutup
+      final dir = await getApplicationSupportDirectory();
+      final ext = x.path.contains('.') ? x.path.split('.').last : 'png';
+      final saved = await File(x.path).copy(
+          '${dir.path}/logo_${DateTime.now().millisecondsSinceEpoch}.$ext');
+      final im = await loadUiImage(saved, 800);
+      final oldPath = _prefs?.getString('logoPath');
+      final oldImg = _wm.logo;
+      setState(() {
+        _wm.logo = im;
+        _wm.showLogo = true;
+      });
+      Future.delayed(const Duration(milliseconds: 300), () => oldImg?.dispose());
+      final p = _prefs ?? await SharedPreferences.getInstance();
+      _prefs = p;
+      await p.setString('logoPath', saved.path);
+      await _persist();
+      if (oldPath != null && oldPath != saved.path) {
+        try {
+          await File(oldPath).delete();
+        } catch (_) {}
+      }
+    } catch (e) {
+      _toast('Gagal memuat logo: $e');
+    }
+  }
+
+  Future<void> _removeLogo() async {
+    final old = _wm.logo;
+    setState(() => _wm.logo = null);
+    Future.delayed(const Duration(milliseconds: 300), () => old?.dispose());
+    await _prefs?.remove('logoPath');
   }
 
   /// Alamat dari koordinat lewat OpenStreetMap Nominatim (butuh internet).
@@ -225,12 +418,37 @@ class _HomePageState extends State<HomePage> {
         _manualTime.day, t.hour, t.minute));
   }
 
-  /// Render semua foto jadi PNG sementara (dan simpan ke galeri bila diminta).
-  Future<List<String>> _renderAll({required bool toGallery}) async {
-    final startIndex = _index;
+  /// Gambar 1 foto + watermark -> JPEG (tanpa widget di layar, jadi stabil).
+  Future<Uint8List> _renderOne(File f) async {
+    final photo = await loadUiImage(f, _maxSide);
+    try {
+      final w = photo.width;
+      final h = photo.height;
+      final rec = ui.PictureRecorder();
+      final canvas = Canvas(rec);
+      WatermarkPainter(photo: photo, d: _wm)
+          .paint(canvas, Size(w.toDouble(), h.toDouble()));
+      final pic = rec.endRecording();
+      final out = await pic.toImage(w, h);
+      pic.dispose();
+      final bd = await out.toByteData(format: ui.ImageByteFormat.rawRgba);
+      out.dispose();
+      if (bd == null) throw 'gagal membuat gambar';
+      final raw = bd.buffer.asUint8List(bd.offsetInBytes, bd.lengthInBytes);
+      return await _encodeInIsolate(raw, w, h);
+    } finally {
+      photo.dispose();
+    }
+  }
+
+  /// Render semua foto satu per satu (dan simpan ke galeri bila diminta).
+  /// Foto yang gagal dilewati, yang lain tetap diproses.
+  Future<({List<String> paths, int failed})> _renderAll(
+      {required bool toGallery}) async {
     final stamp = DateTime.now().millisecondsSinceEpoch;
     final dir = await getTemporaryDirectory();
     final paths = <String>[];
+    var failed = 0;
     setState(() {
       _now = DateTime.now(); // jam sama untuk semua foto
       _saving = true;
@@ -239,49 +457,37 @@ class _HomePageState extends State<HomePage> {
     try {
       if (toGallery && !await Gal.hasAccess()) await Gal.requestAccess();
       for (var i = 0; i < _photos.length; i++) {
-        await precacheImage(FileImage(_photos[i]), context);
-        setState(() {
-          _index = i;
-          _progress = i + 1;
-        });
-        await WidgetsBinding.instance.endOfFrame;
-        await Future.delayed(const Duration(milliseconds: 80));
-        final boundary = _boundaryKey.currentContext!.findRenderObject()
-            as RenderRepaintBoundary;
-        final decoded =
-            await decodeImageFromList(await _photos[i].readAsBytes());
-        final widthPx = decoded.width.toDouble();
-        decoded.dispose();
-        final ratio = (widthPx / boundary.size.width).clamp(1.0, 4.0);
-        final image = await boundary.toImage(pixelRatio: ratio);
-        final data = await image.toByteData(format: ui.ImageByteFormat.png);
-        image.dispose();
-        final bytes = data!.buffer.asUint8List();
-        final f = File('${dir.path}/wm_${stamp}_${i + 1}.png');
-        await f.writeAsBytes(bytes);
-        paths.add(f.path);
-        if (toGallery) {
-          await Gal.putImageBytes(bytes,
-              album: 'Watermark Foto', name: 'wm_${stamp}_${i + 1}');
+        if (mounted) setState(() => _progress = i + 1);
+        try {
+          final bytes = await _renderOne(_photos[i]);
+          final f = File('${dir.path}/wm_${stamp}_${i + 1}.jpg');
+          await f.writeAsBytes(bytes, flush: true);
+          if (toGallery) {
+            await Gal.putImage(f.path, album: 'Watermark Foto');
+          }
+          paths.add(f.path);
+        } catch (_) {
+          failed++;
         }
+        // beri napas ke UI & garbage collector antar foto
+        await Future.delayed(const Duration(milliseconds: 50));
       }
     } finally {
-      if (mounted) {
-        setState(() {
-          _saving = false;
-          _index = startIndex;
-        });
-      }
+      if (mounted) setState(() => _saving = false);
     }
-    return paths;
+    return (paths: paths, failed: failed);
   }
+
+  String _summary(int ok, int failed) => failed == 0
+      ? '$ok foto tersimpan di galeri (album Watermark Foto)'
+      : '$ok foto tersimpan, $failed gagal. Coba simpan ulang yang gagal.';
 
   Future<void> _save() async {
     if (_photos.isEmpty) return;
     try {
-      final p = await _renderAll(toGallery: true);
-      if (mounted) setState(() => _results = p);
-      _toast('${p.length} foto tersimpan di galeri (album Watermark Foto)');
+      final r = await _renderAll(toGallery: true);
+      if (mounted) setState(() => _results = r.paths);
+      _toast(_summary(r.paths.length, r.failed));
     } catch (e) {
       _toast('Gagal menyimpan: $e');
     }
@@ -290,10 +496,15 @@ class _HomePageState extends State<HomePage> {
   Future<void> _share() async {
     if (_photos.isEmpty) return;
     try {
-      final p = await _renderAll(toGallery: false);
+      final r = await _renderAll(toGallery: false);
+      if (r.paths.isEmpty) {
+        _toast('Gagal membuat foto untuk dibagikan');
+        return;
+      }
+      if (r.failed > 0) _toast('${r.failed} foto gagal diproses');
       await SharePlus.instance.share(
         ShareParams(
-          files: p.map((e) => XFile(e, mimeType: 'image/png')).toList(),
+          files: r.paths.map((e) => XFile(e, mimeType: 'image/jpeg')).toList(),
         ),
       );
     } catch (e) {
@@ -353,7 +564,10 @@ class _HomePageState extends State<HomePage> {
     return FilterChip(
       label: Text(label),
       selected: value,
-      onSelected: (v) => setState(() => onChanged(v)),
+      onSelected: (v) {
+        setState(() => onChanged(v));
+        _persist();
+      },
     );
   }
 
@@ -361,7 +575,7 @@ class _HomePageState extends State<HomePage> {
   Widget build(BuildContext context) {
     _syncData();
     return Scaffold(
-      appBar: AppBar(title: const Text('Watermark Foto  v1.6')),
+      appBar: AppBar(title: const Text('Watermark Foto  v1.7')),
       body: ListView(
         padding: const EdgeInsets.all(16),
         children: [
@@ -386,7 +600,7 @@ class _HomePageState extends State<HomePage> {
                 itemCount: _photos.length,
                 separatorBuilder: (_, __) => const SizedBox(width: 6),
                 itemBuilder: (_, i) => GestureDetector(
-                  onTap: _saving ? null : () => setState(() => _index = i),
+                  onTap: _saving ? null : () => _selectIndex(i),
                   child: Container(
                     decoration: BoxDecoration(
                       border: Border.all(
@@ -410,20 +624,16 @@ class _HomePageState extends State<HomePage> {
           ],
           const SizedBox(height: 12),
           if (_photo != null)
-            RepaintBoundary(
-              key: _boundaryKey,
-              child: LayoutBuilder(
-                builder: (context, c) => Stack(
-                  children: [
-                    Image.file(_photo!, key: ValueKey(_photo!.path),
-                        width: c.maxWidth, fit: BoxFit.fitWidth),
-                    Positioned.fill(
-                      child: WatermarkOverlay(width: c.maxWidth, d: _wm),
+            _preview == null
+                ? const SizedBox(
+                    height: 200,
+                    child: Center(child: CircularProgressIndicator()))
+                : AspectRatio(
+                    aspectRatio: _preview!.width / _preview!.height,
+                    child: CustomPaint(
+                      painter: WatermarkPainter(photo: _preview, d: _wm),
                     ),
-                  ],
-                ),
-              ),
-            ),
+                  ),
           const SizedBox(height: 16),
           Text('Tampilkan / sembunyikan', style: Theme.of(context).textTheme.titleSmall),
           const SizedBox(height: 8),
@@ -443,10 +653,25 @@ class _HomePageState extends State<HomePage> {
           const SizedBox(height: 16),
           TextField(
             controller: _titleCtrl,
-            decoration: const InputDecoration(
-                labelText: 'Judul (mis. Perjalanan Dinas)',
-                border: OutlineInputBorder()),
+            decoration: InputDecoration(
+              labelText: 'Judul (mis. Perjalanan Dinas)',
+              border: const OutlineInputBorder(),
+              helperText: _titleCtrl.text.trim() == _savedTitle
+                  ? 'Judul tersimpan: $_savedTitle'
+                  : 'Belum disimpan - tekan "Simpan judul"',
+            ),
+            textInputAction: TextInputAction.done,
             onChanged: (_) => setState(() {}),
+            onSubmitted: (_) => _saveTitle(),
+          ),
+          const SizedBox(height: 8),
+          Align(
+            alignment: Alignment.centerLeft,
+            child: FilledButton.tonalIcon(
+              onPressed: _titleCtrl.text.trim() == _savedTitle ? null : _saveTitle,
+              icon: const Icon(Icons.bookmark_added_outlined),
+              label: const Text('Simpan judul'),
+            ),
           ),
           if (_wm.showBadge) ...[
             const SizedBox(height: 12),
@@ -455,7 +680,10 @@ class _HomePageState extends State<HomePage> {
               decoration: const InputDecoration(
                   labelText: 'Teks pojok kiri atas',
                   border: OutlineInputBorder()),
-              onChanged: (_) => setState(() {}),
+              onChanged: (_) {
+                setState(() {});
+                _persist();
+              },
             ),
           ],
           const SizedBox(height: 12),
@@ -531,12 +759,15 @@ class _HomePageState extends State<HomePage> {
                 IconButton.outlined(
                   tooltip: 'Hapus logo',
                   icon: const Icon(Icons.delete_outline),
-                  onPressed: () => setState(() => _wm.logo = null),
+                  onPressed: _removeLogo,
                 ),
               ],
             ],
           ),
           if (_wm.logo != null) ...[
+            const SizedBox(height: 6),
+            Text('Logo tersimpan otomatis, tetap ada saat aplikasi dibuka lagi.',
+                style: Theme.of(context).textTheme.bodySmall),
             const SizedBox(height: 8),
             Row(
               children: [
@@ -547,6 +778,7 @@ class _HomePageState extends State<HomePage> {
                     max: 2.0,
                     value: _wm.logoScale,
                     onChanged: (v) => setState(() => _wm.logoScale = v),
+                    onChangeEnd: (_) => _persist(),
                   ),
                 ),
               ],
@@ -593,128 +825,169 @@ class _HomePageState extends State<HomePage> {
   }
 }
 
-/// Tampilan watermark ala Timemark. Ukuran font ikut lebar foto.
-/// Logo ada di sebelah kiri kotak judul + jam.
-class WatermarkOverlay extends StatelessWidget {
-  const WatermarkOverlay({super.key, required this.width, required this.d});
+/// Melukis foto + watermark ala Timemark.
+/// Dipakai untuk pratinjau DAN hasil akhir, jadi tampilannya selalu sama.
+class WatermarkPainter extends CustomPainter {
+  WatermarkPainter({required this.photo, required this.d});
 
-  final double width;
+  final ui.Image? photo;
   final WmData d;
 
   @override
-  Widget build(BuildContext context) {
-    final s = width / 400;
-    const shadow = [Shadow(blurRadius: 4, color: Colors.black87)];
-    TextStyle txt(double size, {bool bold = false}) => TextStyle(
-          color: Colors.white,
-          fontSize: size * s,
-          fontWeight: bold ? FontWeight.bold : FontWeight.normal,
-          shadows: shadow,
-          height: 1.25,
-        );
+  void paint(Canvas canvas, Size size) {
+    final p = photo;
+    if (p != null) {
+      canvas.drawImageRect(
+        p,
+        Rect.fromLTWH(0, 0, p.width.toDouble(), p.height.toDouble()),
+        Offset.zero & size,
+        Paint()..filterQuality = FilterQuality.medium,
+      );
+    }
+    drawWatermark(canvas, size, d);
+  }
 
-    final hasLogo = d.logo != null && d.showLogo;
-    final showTitle = d.showTitle && d.title.trim().isNotEmpty;
-    final showTimeBox = showTitle || d.showTime;
-    final showTopRow = showTimeBox || hasLogo;
-    final showAddr = d.showAddress && d.address.trim().isNotEmpty;
-    final showCoords = d.showCoords && d.coords.isNotEmpty;
-    final showTextBlock = d.showDate || showAddr || showCoords;
+  @override
+  bool shouldRepaint(covariant WatermarkPainter oldDelegate) => true;
+}
 
-    final timeBox = Container(
-      decoration: BoxDecoration(
-        color: Colors.white,
-        borderRadius: BorderRadius.circular(5 * s),
-      ),
-      padding: EdgeInsets.all(3 * s),
-      child: Row(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          if (showTitle)
-            Container(
-              color: const Color(0xFFFFC107),
-              padding: EdgeInsets.symmetric(horizontal: 8 * s, vertical: 4 * s),
-              child: Text(d.title,
-                  style: TextStyle(
-                      color: Colors.black,
-                      fontSize: 15 * s,
-                      fontWeight: FontWeight.bold)),
-            ),
-          if (d.showTime)
-            Padding(
-              padding: EdgeInsets.symmetric(horizontal: 8 * s),
-              child: Text(d.time,
-                  style: TextStyle(
-                      color: const Color(0xFF0D2B5E),
-                      fontSize: 26 * s,
-                      fontWeight: FontWeight.bold)),
-            ),
-        ],
-      ),
-    );
+const _amber = Color(0xFFFFC107);
+const _navy = Color(0xFF0D2B5E);
 
-    final info = Column(
-      mainAxisSize: MainAxisSize.min,
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        if (showTopRow)
-          Row(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.center,
-            children: [
-              if (hasLogo)
-                Padding(
-                  padding: EdgeInsets.only(right: showTimeBox ? 8 * s : 0),
-                  child: Image.file(d.logo!,
-                      height: 42 * s * d.logoScale, fit: BoxFit.contain),
-                ),
-              if (showTimeBox) Flexible(child: timeBox),
-            ],
-          ),
-        if (showTopRow && showTextBlock) SizedBox(height: 8 * s),
-        if (showTextBlock)
-          IntrinsicHeight(
-            child: Row(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                Container(width: 3 * s, color: const Color(0xFFFFC107)),
-                SizedBox(width: 8 * s),
-                Flexible(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      if (d.showDate) Text(d.date, style: txt(15, bold: true)),
-                      if (showAddr) Text(d.address, style: txt(13)),
-                      if (showCoords) Text(d.coords, style: txt(12)),
-                    ],
-                  ),
-                ),
-              ],
-            ),
-          ),
-      ],
-    );
+TextPainter _tp(String text, TextStyle style, double maxWidth, {int? maxLines}) {
+  final p = TextPainter(
+    text: TextSpan(text: text, style: style),
+    textDirection: TextDirection.ltr,
+    maxLines: maxLines,
+    ellipsis: maxLines != null ? '...' : null,
+  );
+  p.layout(maxWidth: math.max(1, maxWidth));
+  return p;
+}
 
-    return Stack(
-      fit: StackFit.expand,
-      children: [
-        if (d.showBadge && d.badge.trim().isNotEmpty)
-          Align(
-            alignment: Alignment.topLeft,
-            child: Padding(
-              padding: EdgeInsets.all(12 * s),
-              child: Text(d.badge, style: txt(13, bold: true)),
-            ),
-          ),
-        Align(
-          alignment: Alignment.bottomLeft,
-          child: Padding(
-            padding: EdgeInsets.fromLTRB(12 * s, 0, 12 * s, 12 * s),
-            child: info,
-          ),
-        ),
-      ],
-    );
+/// Ukuran watermark mengikuti SISI TERPENDEK foto (bukan lebar), dan lebar
+/// kotak dibatasi tetap, sehingga potret & lanskap tampil sama besar.
+void drawWatermark(Canvas canvas, Size size, WmData d) {
+  final u = math.min(size.width, size.height) / 400; // 1 "unit desain"
+  final marginX = 14 * u;
+  final marginBottom = math.max(18 * u, size.height * 0.05);
+  final maxW = math.min(size.width - 2 * marginX, 372 * u);
+
+  TextStyle st(double fs,
+          {bool bold = false, Color color = Colors.white, bool shadow = true}) =>
+      TextStyle(
+        color: color,
+        fontSize: fs * u,
+        fontWeight: bold ? FontWeight.bold : FontWeight.normal,
+        height: 1.25,
+        shadows: shadow
+            ? [Shadow(blurRadius: 3 * u, color: Colors.black87, offset: Offset(0, u))]
+            : null,
+      );
+
+  final logo = d.showLogo ? d.logo : null;
+  final title = d.title.trim();
+  final showTitle = d.showTitle && title.isNotEmpty;
+  final showTime = d.showTime && d.time.isNotEmpty;
+  final showBox = showTitle || showTime;
+  final showDate = d.showDate && d.date.isNotEmpty;
+  final showAddr = d.showAddress && d.address.trim().isNotEmpty;
+  final showCoords = d.showCoords && d.coords.isNotEmpty;
+  final showTextBlock = showDate || showAddr || showCoords;
+
+  // Teks pojok kiri atas
+  if (d.showBadge && d.badge.trim().isNotEmpty) {
+    final t = _tp(d.badge.trim(), st(13, bold: true), maxW);
+    t.paint(canvas, Offset(marginX, math.max(14 * u, size.height * 0.03)));
+  }
+
+  var bottom = size.height - marginBottom;
+
+  // Blok teks (tanggal, alamat, koordinat) dengan garis kuning di kiri
+  if (showTextBlock) {
+    final barW = 3 * u;
+    final gap = 8 * u;
+    final textW = maxW - barW - gap;
+    final tps = <TextPainter>[
+      if (showDate) _tp(d.date, st(15, bold: true), textW),
+      if (showAddr) _tp(d.address.trim(), st(13), textW),
+      if (showCoords) _tp(d.coords, st(12), textW),
+    ];
+    final h = tps.fold<double>(0, (a, t) => a + t.height);
+    final top = bottom - h;
+    canvas.drawRect(Rect.fromLTWH(marginX, top, barW, h), Paint()..color = _amber);
+    var y = top;
+    for (final t in tps) {
+      t.paint(canvas, Offset(marginX + barW + gap, y));
+      y += t.height;
+    }
+    bottom = top - 8 * u;
+  }
+
+  // Baris atas: logo + kotak (judul kuning + jam)
+  if (logo != null || showBox) {
+    final logoH = logo != null ? 42 * u * d.logoScale : 0.0;
+    final logoW = logo != null ? logoH * logo.width / logo.height : 0.0;
+    final logoGap = (logo != null && showBox) ? 8 * u : 0.0;
+
+    final pad = 3 * u;
+    TextPainter? titleTp;
+    TextPainter? timeTp;
+    var titleBoxW = 0.0, titleBoxH = 0.0, timeW = 0.0, innerH = 0.0;
+    var boxW = 0.0, boxH = 0.0;
+    if (showBox) {
+      final availInner = maxW - logoW - logoGap - 2 * pad;
+      if (showTime) {
+        timeTp = _tp(d.time, st(26, bold: true, color: _navy, shadow: false), availInner);
+        timeW = timeTp.width + 16 * u;
+      }
+      if (showTitle) {
+        titleTp = _tp(title, st(15, bold: true, color: Colors.black, shadow: false),
+            math.max(40 * u, availInner - timeW - 16 * u),
+            maxLines: 1);
+        titleBoxW = titleTp.width + 16 * u;
+        titleBoxH = titleTp.height + 8 * u;
+      }
+      innerH = math.max(titleBoxH, timeTp?.height ?? 0);
+      boxW = titleBoxW + timeW + 2 * pad;
+      boxH = innerH + 2 * pad;
+    }
+
+    final rowH = math.max(logoH, boxH);
+    final rowTop = bottom - rowH;
+    var x = marginX;
+
+    if (logo != null) {
+      canvas.drawImageRect(
+        logo,
+        Rect.fromLTWH(0, 0, logo.width.toDouble(), logo.height.toDouble()),
+        Rect.fromLTWH(x, rowTop + (rowH - logoH) / 2, logoW, logoH),
+        Paint()..filterQuality = FilterQuality.high,
+      );
+      x += logoW + logoGap;
+    }
+
+    if (showBox) {
+      final boxTop = rowTop + (rowH - boxH) / 2;
+      canvas.drawRRect(
+        RRect.fromRectAndRadius(
+            Rect.fromLTWH(x, boxTop, boxW, boxH), Radius.circular(5 * u)),
+        Paint()..color = Colors.white,
+      );
+      var cx = x + pad;
+      final innerTop = boxTop + pad;
+      if (titleTp != null) {
+        final yTop = innerTop + (innerH - titleBoxH) / 2;
+        canvas.drawRect(Rect.fromLTWH(cx, yTop, titleBoxW, titleBoxH),
+            Paint()..color = _amber);
+        titleTp.paint(canvas, Offset(cx + 8 * u, yTop + 4 * u));
+        cx += titleBoxW;
+      }
+      if (timeTp != null) {
+        timeTp.paint(
+            canvas, Offset(cx + 8 * u, innerTop + (innerH - timeTp.height) / 2));
+      }
+    }
   }
 }
 
