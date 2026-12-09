@@ -15,6 +15,7 @@ import 'package:image_picker/image_picker.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:share_plus/share_plus.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+import 'camera_page.dart';
 import 'package:intl/date_symbol_data_local.dart';
 import 'package:intl/intl.dart' hide TextDirection;
 
@@ -54,6 +55,31 @@ class WmData {
   bool showCoords = false;
   bool showLogo = true;
   bool showBadge = false;
+
+  /// Salinan lengkap (logo ikut diklon) - dipakai kamera supaya jam & teks
+  /// dibekukan tepat saat jepret.
+  WmData clone() => WmData()
+    ..title = title
+    ..time = time
+    ..date = date
+    ..address = address
+    ..coords = coords
+    ..badge = badge
+    ..logo = logo?.clone()
+    ..logoScale = logoScale
+    ..showTitle = showTitle
+    ..showTime = showTime
+    ..showDate = showDate
+    ..showAddress = showAddress
+    ..showCoords = showCoords
+    ..showLogo = showLogo
+    ..showBadge = showBadge;
+}
+
+/// Pengaturan jam (dipisah agar bisa dipakai bersama layar kamera).
+class TimeCfg {
+  bool auto = true;
+  DateTime manual = DateTime.now();
 }
 
 class HomePage extends StatefulWidget {
@@ -64,6 +90,161 @@ class HomePage extends StatefulWidget {
 
 const _defaultTitle = 'Perjalanan Dinas';
 const _maxSide = 2560; // sisi terpanjang hasil (aman untuk memori HP)
+
+const _camMaxSide = 3264; // sisi terpanjang hasil kamera (lebih tajam dari galeri)
+
+Future<ui.Image> _pixelsToImage(Uint8List px, int w, int h) {
+  final c = Completer<ui.Image>();
+  ui.decodeImageFromPixels(px, w, h, ui.PixelFormat.rgba8888, c.complete);
+  return c.future;
+}
+
+Uint8List _encodeJpgQ(Map<String, Object> m) {
+  final raw = (m['bytes'] as TransferableTypedData).materialize().asUint8List();
+  final im = img.Image.fromBytes(
+    width: m['w'] as int,
+    height: m['h'] as int,
+    bytes: raw.buffer,
+    bytesOffset: raw.offsetInBytes,
+    numChannels: 4,
+  );
+  return Uint8List.fromList(img.encodeJpg(im, quality: m['q'] as int));
+}
+
+Future<Uint8List> _encodeInIsolateQ(Uint8List raw, int w, int h, int q) {
+  final args = <String, Object>{
+    'w': w,
+    'h': h,
+    'q': q,
+    'bytes': TransferableTypedData.fromList([raw]),
+  };
+  return Isolate.run(() => _encodeJpgQ(args));
+}
+
+Uint8List _enhanceJob(Map<String, Object> m) {
+  final p = (m['data'] as TransferableTypedData).materialize().asUint8List();
+  _enhanceRgba(p, m['w'] as int, m['h'] as int,
+      night: m['night'] as bool, enhance: m['enhance'] as bool);
+  return p;
+}
+
+Future<Uint8List> _enhanceInIsolate(
+    Uint8List src, int w, int h, bool night, bool enhance) {
+  final args = <String, Object>{
+    'data': TransferableTypedData.fromList([src]),
+    'w': w,
+    'h': h,
+    'night': night,
+    'enhance': enhance,
+  };
+  return Isolate.run(() => _enhanceJob(args));
+}
+
+/// Perbaikan foto (di isolate, langsung pada piksel RGBA):
+/// 1) auto-levels + gamma adaptif (mengangkat bayangan; kuat di mode malam),
+/// 2) kurva kontras lembut + saturasi,
+/// 3) normal: penajaman halus / malam: peredam noise halus.
+void _enhanceRgba(Uint8List p, int w, int h,
+    {required bool night, required bool enhance}) {
+  final n = w * h;
+  if (n <= 0) return;
+  // --- histogram kecerahan (disampel) ---
+  final hist = List<int>.filled(256, 0);
+  var count = 0;
+  for (var i = 0; i < n; i += 7) {
+    final o = i * 4;
+    final l = (p[o] * 54 + p[o + 1] * 183 + p[o + 2] * 19) >> 8;
+    hist[l]++;
+    count++;
+  }
+  if (count == 0) return;
+  int pct(double f) {
+    final target = (count * f).round();
+    var acc = 0;
+    for (var v = 0; v < 256; v++) {
+      acc += hist[v];
+      if (acc >= target) return v;
+    }
+    return 255;
+  }
+
+  var lo = pct(0.005);
+  var hi = pct(0.995);
+  if (hi - lo < 64) {
+    lo = 0;
+    hi = 255;
+  }
+  lo = math.min(lo, 40);
+  hi = math.max(hi, 200);
+  double stretch(int v) => ((v - lo) / (hi - lo)).clamp(0.0, 1.0).toDouble();
+  var mean = 0.0;
+  for (var v = 0; v < 256; v++) {
+    mean += hist[v] * stretch(v);
+  }
+  mean /= count;
+  final target = night ? 0.45 : 0.40;
+  final gMin = night ? 0.45 : 0.80;
+  var gamma = 1.0;
+  if (mean > 0.01 && mean < 0.99) {
+    gamma = (math.log(target) / math.log(mean)).clamp(gMin, 1.0).toDouble();
+  }
+  final k = night ? 0.15 : 0.25; // kekuatan kurva-S
+  final lut = Uint8List(256);
+  for (var v = 0; v < 256; v++) {
+    var x = stretch(v);
+    x = math.pow(x, gamma).toDouble();
+    final sm = x * x * (3 - 2 * x);
+    x = x * (1 - k) + sm * k;
+    lut[v] = (x * 255).round().clamp(0, 255).toInt();
+  }
+  final satQ = ((night ? 1.22 : 1.12) * 256).round();
+  for (var o = 0; o < p.length; o += 4) {
+    var r = lut[p[o]];
+    var g = lut[p[o + 1]];
+    var b = lut[p[o + 2]];
+    final l = (r * 54 + g * 183 + b * 19) >> 8;
+    r = l + (((r - l) * satQ) >> 8);
+    g = l + (((g - l) * satQ) >> 8);
+    b = l + (((b - l) * satQ) >> 8);
+    p[o] = r < 0 ? 0 : (r > 255 ? 255 : r);
+    p[o + 1] = g < 0 ? 0 : (g > 255 ? 255 : g);
+    p[o + 2] = b < 0 ? 0 : (b > 255 ? 255 : b);
+  }
+  // --- tajam (positif) / redam noise (negatif), kernel 3x3 ---
+  final amt = night ? -0.30 : (enhance ? 0.60 : 0.0);
+  if (amt == 0.0 || w < 3 || h < 3) return;
+  final amtQ = (amt * 256).round();
+  final stride = w * 4;
+  final prev = Uint8List(stride);
+  final cur = Uint8List(stride);
+  for (var y = 0; y < h; y++) {
+    final base = y * stride;
+    cur.setRange(0, stride, p, base);
+    final up = y > 0 ? prev : cur;
+    final hasDn = y < h - 1;
+    final dn = hasDn ? p : cur;
+    final dOff = hasDn ? base + stride : 0;
+    for (var x = 1; x < w - 1; x++) {
+      final i = x * 4;
+      for (var c = 0; c < 3; c++) {
+        final q = i + c;
+        final sum = up[q - 4] +
+            up[q] +
+            up[q + 4] +
+            cur[q - 4] +
+            cur[q] +
+            cur[q + 4] +
+            dn[dOff + q - 4] +
+            dn[dOff + q] +
+            dn[dOff + q + 4];
+        final blur = sum ~/ 9;
+        final v = cur[q] + (((cur[q] - blur) * amtQ) >> 8);
+        p[base + q] = v < 0 ? 0 : (v > 255 ? 255 : v);
+      }
+    }
+    prev.setRange(0, stride, cur);
+  }
+}
 
 /// Muat gambar ke ui.Image, otomatis dikecilkan bila sisi terpanjang > maxSide.
 Future<ui.Image> loadUiImage(File f, int maxSide) async {
@@ -129,9 +310,16 @@ class _HomePageState extends State<HomePage> {
   File? get _photo => _photos.isEmpty ? null : _photos[_index];
   double? _lat;
   double? _lng;
-  bool _autoTime = true;
+  final _timeCfg = TimeCfg();
+  bool get _autoTime => _timeCfg.auto;
+  set _autoTime(bool v) => _timeCfg.auto = v;
+  DateTime get _manualTime => _timeCfg.manual;
+  set _manualTime(DateTime v) => _timeCfg.manual = v;
   DateTime _now = DateTime.now();
-  DateTime _manualTime = DateTime.now();
+  // Berdenyut setiap setState -> pratinjau kamera & panel edit ikut diperbarui.
+  final ValueNotifier<int> _bump = ValueNotifier<int>(0);
+  Future<void> _shotQueue = Future.value();
+  int _shotSeq = 0;
   Timer? _ticker;
   bool _loadingLoc = false;
   bool _saving = false;
@@ -154,6 +342,7 @@ class _HomePageState extends State<HomePage> {
     _badgeCtrl.dispose();
     _preview?.dispose();
     _wm.logo?.dispose();
+    _bump.dispose();
     super.dispose();
   }
 
@@ -230,6 +419,140 @@ class _HomePageState extends State<HomePage> {
     ScaffoldMessenger.of(context)
       ..hideCurrentSnackBar()
       ..showSnackBar(SnackBar(content: Text(msg)));
+  }
+
+
+  @override
+  void setState(VoidCallback fn) {
+    super.setState(fn);
+    _bump.value++;
+  }
+
+  // ---------- Kamera ----------
+  Future<void> _openCamera({bool front = false}) async {
+    if (_saving) return;
+    await Navigator.of(context).push(MaterialPageRoute(
+      builder: (_) => CameraPage(
+        startFront: front,
+        wm: _wm,
+        changes: _bump,
+        syncData: _syncData,
+        snapshot: _snapshotWm,
+        editorBuilder: _settingsWidgets,
+        process: _processShot,
+        onReady: () {
+          if (_addressCtrl.text.trim().isEmpty) _fetchLocation();
+        },
+      ),
+    ));
+  }
+
+  /// Kamera bawaan HP (HDR / mode malam bawaan pabrikan), lalu diberi watermark.
+  Future<void> _takeWithPhoneCamera() async {
+    try {
+      final x = await _picker.pickImage(source: ImageSource.camera);
+      if (x == null) return;
+      setState(() {
+        _photos = [File(x.path)];
+        _index = 0;
+      });
+      _loadPreview();
+      if (_addressCtrl.text.trim().isEmpty) _fetchLocation();
+    } catch (e) {
+      _toast('Gagal membuka kamera bawaan: $e');
+    }
+  }
+
+  WmData _snapshotWm() {
+    _now = DateTime.now();
+    _syncData();
+    return _wm.clone();
+  }
+
+  /// Antrian: foto diproses satu per satu supaya memori HP aman,
+  /// sementara pengguna boleh terus memotret.
+  Future<String> _processShot(File raw, WmData? wm,
+      {required bool night, required bool enhance, required bool mirror}) {
+    final c = Completer<String>();
+    _shotQueue = _shotQueue.then((_) async {
+      try {
+        c.complete(await _processShotNow(raw, wm, night, enhance, mirror));
+      } catch (e, st) {
+        c.completeError(e, st);
+      }
+    });
+    return c.future;
+  }
+
+  Future<String> _processShotNow(
+      File raw, WmData? wm, bool night, bool enhance, bool mirror) async {
+    try {
+      Uint8List bytes;
+      try {
+        bytes = await _composeShot(raw, wm, night, enhance, mirror, _camMaxSide);
+      } catch (_) {
+        // memori kurang -> ulangi dengan ukuran lebih kecil
+        bytes = await _composeShot(raw, wm, night, enhance, mirror, _maxSide);
+      }
+      final dir = await getTemporaryDirectory();
+      final f = File(
+          '${dir.path}/cam_${DateTime.now().millisecondsSinceEpoch}_${_shotSeq++}.jpg');
+      await f.writeAsBytes(bytes, flush: true);
+      if (!await Gal.hasAccess()) await Gal.requestAccess();
+      await Gal.putImage(f.path, album: 'Watermark Foto');
+      if (mounted) setState(() => _results = [..._results, f.path]);
+      return f.path;
+    } finally {
+      wm?.logo?.dispose();
+      try {
+        await raw.delete();
+      } catch (_) {}
+    }
+  }
+
+  /// Foto mentah -> (perbaikan kualitas) -> watermark -> JPEG kualitas 95.
+  Future<Uint8List> _composeShot(
+      File raw, WmData? wm, bool night, bool enhance, bool mirror,
+      int maxSide) async {
+    var photo = await loadUiImage(raw, maxSide);
+    try {
+      final w = photo.width;
+      final h = photo.height;
+      if (night || enhance) {
+        final bd = await photo.toByteData(format: ui.ImageByteFormat.rawRgba);
+        if (bd == null) throw 'gagal membaca foto';
+        final src = bd.buffer.asUint8List(bd.offsetInBytes, bd.lengthInBytes);
+        final fixed = await _enhanceInIsolate(src, w, h, night, enhance);
+        final better = await _pixelsToImage(fixed, w, h);
+        photo.dispose();
+        photo = better;
+      }
+      // Watermark digambar SETELAH perbaikan, jadi warnanya tidak berubah.
+      final rec = ui.PictureRecorder();
+      final canvas = Canvas(rec);
+      final size = Size(w.toDouble(), h.toDouble());
+      if (mirror) {
+        // cerminkan FOTO saja; teks watermark tetap normal (tidak terbalik)
+        canvas.save();
+        canvas.translate(w.toDouble(), 0);
+        canvas.scale(-1, 1);
+        canvas.drawImage(photo, Offset.zero, Paint());
+        canvas.restore();
+        WatermarkPainter(photo: null, d: wm ?? WmData()).paint(canvas, size);
+      } else {
+        WatermarkPainter(photo: photo, d: wm ?? WmData()).paint(canvas, size);
+      }
+      final pic = rec.endRecording();
+      final out = await pic.toImage(w, h);
+      pic.dispose();
+      final bd2 = await out.toByteData(format: ui.ImageByteFormat.rawRgba);
+      out.dispose();
+      if (bd2 == null) throw 'gagal membuat gambar';
+      final px = bd2.buffer.asUint8List(bd2.offsetInBytes, bd2.lengthInBytes);
+      return await _encodeInIsolateQ(px, w, h, 95);
+    } finally {
+      photo.dispose();
+    }
   }
 
   // ---------- Foto & logo ----------
@@ -560,70 +883,8 @@ class _HomePageState extends State<HomePage> {
     );
   }
 
-  @override
-  Widget build(BuildContext context) {
-    _syncData();
-    return Scaffold(
-      appBar: AppBar(title: const Text('Watermark Foto  v1.7')),
-      body: ListView(
-        padding: const EdgeInsets.all(16),
-        children: [
-          FilledButton.icon(
-            onPressed: _saving ? null : _pickPhoto,
-            icon: const Icon(Icons.photo_library),
-            label: Text(_photos.isEmpty
-                ? 'Pilih foto (bisa banyak sekaligus)'
-                : 'Ganti foto (${_photos.length} dipilih)'),
-          ),
-          if (_photos.length > 1) ...[
-            const SizedBox(height: 8),
-            Text(
-              'Foto ${_index + 1} dari ${_photos.length} - pengaturan berlaku untuk semua foto',
-              style: Theme.of(context).textTheme.bodySmall,
-            ),
-            const SizedBox(height: 6),
-            SizedBox(
-              height: 64,
-              child: ListView.separated(
-                scrollDirection: Axis.horizontal,
-                itemCount: _photos.length,
-                separatorBuilder: (_, __) => const SizedBox(width: 6),
-                itemBuilder: (_, i) => GestureDetector(
-                  onTap: _saving ? null : () => _selectIndex(i),
-                  child: Container(
-                    decoration: BoxDecoration(
-                      border: Border.all(
-                        color: i == _index
-                            ? Theme.of(context).colorScheme.primary
-                            : Colors.transparent,
-                        width: 3,
-                      ),
-                      borderRadius: BorderRadius.circular(6),
-                    ),
-                    child: ClipRRect(
-                      borderRadius: BorderRadius.circular(4),
-                      child: Image.file(_photos[i],
-                          width: 64, height: 58, fit: BoxFit.cover,
-                          cacheWidth: 160),
-                    ),
-                  ),
-                ),
-              ),
-            ),
-          ],
-          const SizedBox(height: 12),
-          if (_photo != null)
-            _preview == null
-                ? const SizedBox(
-                    height: 200,
-                    child: Center(child: CircularProgressIndicator()))
-                : AspectRatio(
-                    aspectRatio: _preview!.width / _preview!.height,
-                    child: CustomPaint(
-                      painter: WatermarkPainter(photo: _preview, d: _wm),
-                    ),
-                  ),
-          const SizedBox(height: 16),
+  /// Panel pengaturan watermark. Dipakai di layar utama DAN di dalam kamera.
+  List<Widget> _settingsWidgets() => [
           Text('Tampilkan / sembunyikan', style: Theme.of(context).textTheme.titleSmall),
           const SizedBox(height: 8),
           Wrap(
@@ -773,6 +1034,91 @@ class _HomePageState extends State<HomePage> {
               ],
             ),
           ],
+      ];
+
+  @override
+  Widget build(BuildContext context) {
+    _syncData();
+    return Scaffold(
+      appBar: AppBar(title: const Text('Watermark Foto  v1.8')),
+      body: ListView(
+        padding: const EdgeInsets.all(16),
+        children: [
+          FilledButton.icon(
+            onPressed: _saving ? null : () => _openCamera(),
+            icon: const Icon(Icons.photo_camera),
+            label: const Text('Buka kamera (watermark langsung)'),
+          ),
+          const SizedBox(height: 8),
+          FilledButton.tonalIcon(
+            onPressed: _saving ? null : () => _openCamera(front: true),
+            icon: const Icon(Icons.face),
+            label: const Text('Kamera depan (absen / selfie)'),
+          ),
+          const SizedBox(height: 8),
+          OutlinedButton.icon(
+            onPressed: _saving ? null : _takeWithPhoneCamera,
+            icon: const Icon(Icons.camera_alt_outlined),
+            label: const Text('Kamera bawaan HP (HDR/malam bawaan)'),
+          ),
+          const SizedBox(height: 8),
+          FilledButton.tonalIcon(
+            onPressed: _saving ? null : _pickPhoto,
+            icon: const Icon(Icons.photo_library),
+            label: Text(_photos.isEmpty
+                ? 'Pilih foto (bisa banyak sekaligus)'
+                : 'Ganti foto (${_photos.length} dipilih)'),
+          ),
+          if (_photos.length > 1) ...[
+            const SizedBox(height: 8),
+            Text(
+              'Foto ${_index + 1} dari ${_photos.length} - pengaturan berlaku untuk semua foto',
+              style: Theme.of(context).textTheme.bodySmall,
+            ),
+            const SizedBox(height: 6),
+            SizedBox(
+              height: 64,
+              child: ListView.separated(
+                scrollDirection: Axis.horizontal,
+                itemCount: _photos.length,
+                separatorBuilder: (_, __) => const SizedBox(width: 6),
+                itemBuilder: (_, i) => GestureDetector(
+                  onTap: _saving ? null : () => _selectIndex(i),
+                  child: Container(
+                    decoration: BoxDecoration(
+                      border: Border.all(
+                        color: i == _index
+                            ? Theme.of(context).colorScheme.primary
+                            : Colors.transparent,
+                        width: 3,
+                      ),
+                      borderRadius: BorderRadius.circular(6),
+                    ),
+                    child: ClipRRect(
+                      borderRadius: BorderRadius.circular(4),
+                      child: Image.file(_photos[i],
+                          width: 64, height: 58, fit: BoxFit.cover,
+                          cacheWidth: 160),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ],
+          const SizedBox(height: 12),
+          if (_photo != null)
+            _preview == null
+                ? const SizedBox(
+                    height: 200,
+                    child: Center(child: CircularProgressIndicator()))
+                : AspectRatio(
+                    aspectRatio: _preview!.width / _preview!.height,
+                    child: CustomPaint(
+                      painter: WatermarkPainter(photo: _preview, d: _wm),
+                    ),
+                  ),
+          const SizedBox(height: 16),
+          ..._settingsWidgets(),
           const SizedBox(height: 16),
           FilledButton.icon(
             onPressed: (_photo == null || _saving) ? null : _save,
