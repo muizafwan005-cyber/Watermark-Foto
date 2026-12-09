@@ -31,6 +31,8 @@ jobs:
           s = open(p, encoding='utf-8').read()
           perms = (
               '    <uses-permission android:name="android.permission.INTERNET"/>\n'
+              '    <uses-permission android:name="android.permission.CAMERA"/>\n'
+              '    <uses-feature android:name="android.hardware.camera" android:required="false"/>\n'
               '    <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION"/>\n'
               '    <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION"/>\n'
               '    <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" android:maxSdkVersion="29"/>\n'
