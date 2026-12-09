@@ -5,6 +5,7 @@ import 'dart:math' as math;
 import 'package:camera/camera.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:sensors_plus/sensors_plus.dart';
 
 import 'main.dart' show WmData, WatermarkPainter, ViewerPage;
 
@@ -17,6 +18,7 @@ typedef ShotProcessor = Future<String> Function(
   required bool night,
   required bool enhance,
   required bool mirror,
+  required int turns,
 });
 
 /// Kamera dalam aplikasi: pratinjau langsung dengan watermark, centang
@@ -93,6 +95,9 @@ class _CameraPageState extends State<CameraPage> with WidgetsBindingObserver {
   double _maxExp = 0;
   Offset? _focusPt;
   Timer? _focusTimer;
+  // Arah HP dari sensor: putaran searah jarum jam agar gambar tegak (0..3).
+  int _q = 0;
+  StreamSubscription<AccelerometerEvent>? _accSub;
 
   bool get _isFront =>
       _cams.isNotEmpty &&
@@ -102,6 +107,14 @@ class _CameraPageState extends State<CameraPage> with WidgetsBindingObserver {
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+    // Layar kamera selalu potret; arah foto ditentukan sendiri dari sensor
+    // (lebih andal daripada rotasi layar / plugin).
+    SystemChrome.setPreferredOrientations([DeviceOrientation.portraitUp]);
+    try {
+      _accSub = accelerometerEventStream(
+              samplingPeriod: SensorInterval.normalInterval)
+          .listen(_onAcc, onError: (_) {});
+    } catch (_) {}
     _initCameras();
   }
 
@@ -109,6 +122,8 @@ class _CameraPageState extends State<CameraPage> with WidgetsBindingObserver {
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
     _focusTimer?.cancel();
+    _accSub?.cancel();
+    SystemChrome.setPreferredOrientations(DeviceOrientation.values);
     _cdToken++;
     _c?.dispose();
     super.dispose();
@@ -261,7 +276,7 @@ class _CameraPageState extends State<CameraPage> with WidgetsBindingObserver {
         await cam.dispose();
         return;
       }
-      cam.addListener(_onCamValue);
+      await _safe(() => cam.lockCaptureOrientation(DeviceOrientation.portraitUp));
       setState(() {
         _c = cam;
         _initing = false;
@@ -280,9 +295,35 @@ class _CameraPageState extends State<CameraPage> with WidgetsBindingObserver {
     }
   }
 
-  // Gambar ulang pratinjau saat HP diputar (orientasi kamera berubah).
-  void _onCamValue() {
-    if (mounted) setState(() {});
+  void _onAcc(AccelerometerEvent e) {
+    final ax = e.x.abs();
+    final ay = e.y.abs();
+    var nq = _q;
+    if (ay > ax + 2.5 && ay > 5) {
+      nq = e.y > 0 ? 0 : 2; // tegak / terbalik
+    } else if (ax > ay + 2.5 && ax > 5) {
+      nq = e.x > 0 ? 1 : 3; // atas HP ke kiri / ke kanan
+    }
+    if (nq != _q && mounted) setState(() => _q = nq);
+  }
+
+  /// Putaran pratinjau. Pratinjau kamera depan sudah tercermin oleh plugin,
+  /// jadi saat landscape perlu +180 agar cerminnya tetap kiri-kanan.
+  int get _previewTurns =>
+      (_isFront && _q.isOdd) ? (_q + 2) % 4 : _q;
+
+  /// Titik pada layar (0..1, sudah tegak) -> titik pada pratinjau asli.
+  Offset _toSensorPoint(Offset n, int k) {
+    switch (k % 4) {
+      case 1:
+        return Offset(n.dy, 1 - n.dx);
+      case 2:
+        return Offset(1 - n.dx, 1 - n.dy);
+      case 3:
+        return Offset(1 - n.dy, n.dx);
+      default:
+        return n;
+    }
   }
 
   /// Mode malam: naikkan eksposur kamera (EV). Perbaikan nada gelap-terang
@@ -384,14 +425,15 @@ class _CameraPageState extends State<CameraPage> with WidgetsBindingObserver {
       (p.dx / size.width).clamp(0.0, 1.0).toDouble(),
       (p.dy / size.height).clamp(0.0, 1.0).toDouble(),
     );
+    final sp = _toSensorPoint(n, _previewTurns);
     setState(() => _focusPt = p);
     _focusTimer?.cancel();
     _focusTimer = Timer(const Duration(milliseconds: 1500), () {
       if (mounted) setState(() => _focusPt = null);
     });
     _safe(() => c.setFocusMode(FocusMode.auto));
-    _safe(() => c.setFocusPoint(n));
-    _safe(() => c.setExposurePoint(n));
+    _safe(() => c.setFocusPoint(sp));
+    _safe(() => c.setExposurePoint(sp));
   }
 
   void _setZoom(double z) {
@@ -455,10 +497,12 @@ class _CameraPageState extends State<CameraPage> with WidgetsBindingObserver {
       final night = _night;
       final enhance = _enhance;
       final mirror = _isFront && _mirror;
+      // dicermin: balik kiri-kanan lalu putar seperti pratinjau; tidak: putar biasa
+      final turns = mirror ? _previewTurns : _q;
       if (mounted) setState(() => _pending++);
       widget
           .process(File(xf.path), snap,
-              night: night, enhance: enhance, mirror: mirror)
+              night: night, enhance: enhance, mirror: mirror, turns: turns)
           .then(
         (path) {
           if (!mounted) return;
@@ -748,13 +792,9 @@ class _CameraPageState extends State<CameraPage> with WidgetsBindingObserver {
     if (c == null || !c.value.isInitialized) {
       return const CircularProgressIndicator();
     }
-    // Ikuti orientasi FISIK HP (sama dengan arah foto yang dihasilkan), bukan
-    // orientasi layar aplikasi - supaya watermark ikut landscape walau
-    // rotasi layar HP terkunci.
-    final devOri = c.value.lockedCaptureOrientation ?? c.value.deviceOrientation;
-    final landscapeShot = devOri == DeviceOrientation.landscapeLeft ||
-        devOri == DeviceOrientation.landscapeRight;
-    final ar = landscapeShot ? c.value.aspectRatio : 1 / c.value.aspectRatio;
+    // Kotak pratinjau mengikuti arah FISIK HP (dari sensor): potret atau landscape.
+    final k = _previewTurns;
+    final ar = k.isOdd ? c.value.aspectRatio : 1 / c.value.aspectRatio;
     return AspectRatio(
       aspectRatio: ar,
       child: LayoutBuilder(
@@ -769,7 +809,7 @@ class _CameraPageState extends State<CameraPage> with WidgetsBindingObserver {
           child: Stack(
             fit: StackFit.expand,
             children: [
-              CameraPreview(c),
+              RotatedBox(quarterTurns: k, child: CameraPreview(c)),
               if (_wmOn)
                 IgnorePointer(
                   child: AnimatedBuilder(
