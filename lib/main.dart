@@ -472,11 +472,15 @@ class _HomePageState extends State<HomePage> {
   /// Antrian: foto diproses satu per satu supaya memori HP aman,
   /// sementara pengguna boleh terus memotret.
   Future<String> _processShot(File raw, WmData? wm,
-      {required bool night, required bool enhance, required bool mirror}) {
+      {required bool night,
+      required bool enhance,
+      required bool mirror,
+      required int turns}) {
     final c = Completer<String>();
     _shotQueue = _shotQueue.then((_) async {
       try {
-        c.complete(await _processShotNow(raw, wm, night, enhance, mirror));
+        c.complete(
+            await _processShotNow(raw, wm, night, enhance, mirror, turns));
       } catch (e, st) {
         c.completeError(e, st);
       }
@@ -485,14 +489,16 @@ class _HomePageState extends State<HomePage> {
   }
 
   Future<String> _processShotNow(
-      File raw, WmData? wm, bool night, bool enhance, bool mirror) async {
+      File raw, WmData? wm, bool night, bool enhance, bool mirror, int turns) async {
     try {
       Uint8List bytes;
       try {
-        bytes = await _composeShot(raw, wm, night, enhance, mirror, _camMaxSide);
+        bytes = await _composeShot(
+            raw, wm, night, enhance, mirror, turns, _camMaxSide);
       } catch (_) {
         // memori kurang -> ulangi dengan ukuran lebih kecil
-        bytes = await _composeShot(raw, wm, night, enhance, mirror, _maxSide);
+        bytes =
+            await _composeShot(raw, wm, night, enhance, mirror, turns, _maxSide);
       }
       final dir = await getTemporaryDirectory();
       final f = File(
@@ -512,7 +518,7 @@ class _HomePageState extends State<HomePage> {
 
   /// Foto mentah -> (perbaikan kualitas) -> watermark -> JPEG kualitas 95.
   Future<Uint8List> _composeShot(
-      File raw, WmData? wm, bool night, bool enhance, bool mirror,
+      File raw, WmData? wm, bool night, bool enhance, bool mirror, int turns,
       int maxSide) async {
     var photo = await loadUiImage(raw, maxSide);
     try {
@@ -530,26 +536,44 @@ class _HomePageState extends State<HomePage> {
       // Watermark digambar SETELAH perbaikan, jadi warnanya tidak berubah.
       final rec = ui.PictureRecorder();
       final canvas = Canvas(rec);
-      final size = Size(w.toDouble(), h.toDouble());
-      if (mirror) {
-        // cerminkan FOTO saja; teks watermark tetap normal (tidak terbalik)
+      // Foto kamera selalu berpiksel potret tegak. Di sini diputar sesuai arah
+      // HP saat jepret (turns = putaran searah jarum jam, kelipatan 90 derajat),
+      // lalu watermark digambar pada hasil yang sudah tegak.
+      final t = turns % 4;
+      final ow = t.isOdd ? h : w;
+      final oh = t.isOdd ? w : h;
+      final size = Size(ow.toDouble(), oh.toDouble());
+      if (t == 0 && !mirror) {
+        WatermarkPainter(photo: photo, d: wm ?? WmData()).paint(canvas, size);
+      } else {
         canvas.save();
-        canvas.translate(w.toDouble(), 0);
-        canvas.scale(-1, 1);
+        if (t == 1) {
+          canvas.translate(h.toDouble(), 0);
+          canvas.rotate(math.pi / 2);
+        } else if (t == 2) {
+          canvas.translate(w.toDouble(), h.toDouble());
+          canvas.rotate(math.pi);
+        } else if (t == 3) {
+          canvas.translate(0, w.toDouble());
+          canvas.rotate(-math.pi / 2);
+        }
+        if (mirror) {
+          // cerminkan FOTO saja; teks watermark tetap normal (tidak terbalik)
+          canvas.translate(w.toDouble(), 0);
+          canvas.scale(-1, 1);
+        }
         canvas.drawImage(photo, Offset.zero, Paint());
         canvas.restore();
         WatermarkPainter(photo: null, d: wm ?? WmData()).paint(canvas, size);
-      } else {
-        WatermarkPainter(photo: photo, d: wm ?? WmData()).paint(canvas, size);
       }
       final pic = rec.endRecording();
-      final out = await pic.toImage(w, h);
+      final out = await pic.toImage(ow, oh);
       pic.dispose();
       final bd2 = await out.toByteData(format: ui.ImageByteFormat.rawRgba);
       out.dispose();
       if (bd2 == null) throw 'gagal membuat gambar';
       final px = bd2.buffer.asUint8List(bd2.offsetInBytes, bd2.lengthInBytes);
-      return await _encodeInIsolateQ(px, w, h, 95);
+      return await _encodeInIsolateQ(px, ow, oh, 95);
     } finally {
       photo.dispose();
     }
