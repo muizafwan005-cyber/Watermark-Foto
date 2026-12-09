@@ -261,6 +261,7 @@ class _CameraPageState extends State<CameraPage> with WidgetsBindingObserver {
         await cam.dispose();
         return;
       }
+      cam.addListener(_onCamValue);
       setState(() {
         _c = cam;
         _initing = false;
@@ -277,6 +278,11 @@ class _CameraPageState extends State<CameraPage> with WidgetsBindingObserver {
     } finally {
       _starting = false;
     }
+  }
+
+  // Gambar ulang pratinjau saat HP diputar (orientasi kamera berubah).
+  void _onCamValue() {
+    if (mounted) setState(() {});
   }
 
   /// Mode malam: naikkan eksposur kamera (EV). Perbaikan nada gelap-terang
@@ -742,7 +748,13 @@ class _CameraPageState extends State<CameraPage> with WidgetsBindingObserver {
     if (c == null || !c.value.isInitialized) {
       return const CircularProgressIndicator();
     }
-    final ar = portrait ? 1 / c.value.aspectRatio : c.value.aspectRatio;
+    // Ikuti orientasi FISIK HP (sama dengan arah foto yang dihasilkan), bukan
+    // orientasi layar aplikasi - supaya watermark ikut landscape walau
+    // rotasi layar HP terkunci.
+    final devOri = c.value.lockedCaptureOrientation ?? c.value.deviceOrientation;
+    final landscapeShot = devOri == DeviceOrientation.landscapeLeft ||
+        devOri == DeviceOrientation.landscapeRight;
+    final ar = landscapeShot ? c.value.aspectRatio : 1 / c.value.aspectRatio;
     return AspectRatio(
       aspectRatio: ar,
       child: LayoutBuilder(
