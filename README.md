@@ -1,4 +1,4 @@
-[README.md](https://github.com/user-attachments/files/33924847/README.md)
+[README.md](https://github.com/user-attachments/files/36094896/README.md)
 # Watermark Foto
 
 Pilih foto dari galeri, tambahkan watermark jam, tanggal, dan lokasi (gaya Timemark), lalu simpan ke galeri.
@@ -30,3 +30,15 @@ Tap thumbnail untuk melihat pratinjau tiap foto. Tombol "Simpan semua" memproses
 - **Banyak foto lebih stabil**: foto diproses satu per satu tanpa lewat layar, hasil dikecilkan otomatis (maks 2560 px) agar memori HP aman. Bila ada satu foto gagal, foto lain tetap tersimpan dan jumlah yang gagal ditampilkan.
 - **Watermark konsisten ala Timemark**: ukuran mengikuti sisi terpendek foto dan lebar kotak dibatasi, sehingga potret dan lanskap sama besar. Jarak dari bawah dibuat lebih tinggi untuk potret.
 - Hasil disimpan sebagai JPEG (lebih kecil dari PNG).
+
+## Pembaruan v1.8 - Kamera dalam aplikasi
+Tombol **Buka kamera** di layar utama. Foto langsung diberi watermark dan disimpan ke album "Watermark Foto".
+- **Centang Watermark**: nyalakan/matikan watermark per jepretan. Tombol **Edit** membuka panel yang sama dengan layar utama (judul, jam manual, alamat, logo, chip tampil/sembunyi); pratinjau berubah langsung.
+- **Timer**: mati / 3 / 5 / 10 detik, ada angka hitung mundur (tekan tombol merah untuk batal).
+- **Flash**: mati / auto / nyala / senter (kamera depan: flash layar).
+- **Mode malam**: eksposur kamera dinaikkan + foto dicerahkan & dikurangi noise setelah jepret. Tahan HP stabil.
+- **Perbaiki**: auto-levels, kontras, saturasi, penajaman halus (bisa dimatikan).
+- **Resolusi**: maksimal / tinggi. Zoom cubit, ketuk layar untuk fokus, ganti kamera depan/belakang.
+- Foto diproses di latar belakang, jadi bisa langsung jepret lagi. Hasil bisa dilihat lewat thumbnail.
+- **Kamera bawaan HP**: memakai aplikasi kamera bawaan (HDR/malam pabrikan) lalu diberi watermark - pilihan terbaik bila ingin kualitas semaksimal kamera HP.
+- **Kamera depan (absen)**: tombol khusus di layar utama membuka kamera depan langsung. Di kamera, tombol **Cermin** menentukan hasil selfie dicerminkan seperti pratinjau atau tidak; teks watermark tidak pernah terbalik. Flash di kamera depan memakai layar putih.
