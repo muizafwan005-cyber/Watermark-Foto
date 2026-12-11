@@ -95,9 +95,16 @@ class _CameraPageState extends State<CameraPage> with WidgetsBindingObserver {
   double _maxExp = 0;
   Offset? _focusPt;
   Timer? _focusTimer;
-  // Arah HP dari sensor: putaran searah jarum jam agar gambar tegak (0..3).
+  // Arah HP dari sensor: berapa kali foto/pratinjau (piksel kamera) harus
+  // diputar SEARAH jarum jam (x90 derajat) agar tegak di dunia nyata (0..3).
+  //   0 = HP tegak, 1 = HP miring ke kanan (atas HP ke kanan),
+  //   2 = HP terbalik, 3 = HP miring ke kiri (atas HP ke kiri).
   int _q = 0;
+  double _fx = 0; // percepatan x/y yang sudah dihaluskan
+  double _fy = 9.8;
   StreamSubscription<AccelerometerEvent>? _accSub;
+  String? _msg; // pesan singkat (ikut berputar bersama layar)
+  Timer? _msgTimer;
 
   bool get _isFront =>
       _cams.isNotEmpty &&
@@ -122,6 +129,7 @@ class _CameraPageState extends State<CameraPage> with WidgetsBindingObserver {
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
     _focusTimer?.cancel();
+    _msgTimer?.cancel();
     _accSub?.cancel();
     SystemChrome.setPreferredOrientations(DeviceOrientation.values);
     _cdToken++;
@@ -145,12 +153,15 @@ class _CameraPageState extends State<CameraPage> with WidgetsBindingObserver {
     }
   }
 
+  /// Pesan singkat di dalam layar kamera (ikut berputar mengikuti arah HP,
+  /// berbeda dengan SnackBar yang selalu mengikuti layar potret).
   void _toast(String msg, {int ms = 2000}) {
     if (!mounted) return;
-    ScaffoldMessenger.of(context)
-      ..hideCurrentSnackBar()
-      ..showSnackBar(
-          SnackBar(content: Text(msg), duration: Duration(milliseconds: ms)));
+    setState(() => _msg = msg);
+    _msgTimer?.cancel();
+    _msgTimer = Timer(Duration(milliseconds: ms), () {
+      if (mounted) setState(() => _msg = null);
+    });
   }
 
   Future<void> _safe(Future<void> Function() f) async {
@@ -296,16 +307,27 @@ class _CameraPageState extends State<CameraPage> with WidgetsBindingObserver {
   }
 
   void _onAcc(AccelerometerEvent e) {
-    final ax = e.x.abs();
-    final ay = e.y.abs();
+    // Haluskan dulu supaya tidak "loncat" saat HP bergetar / digoyang.
+    _fx = _fx * 0.7 + e.x * 0.3;
+    _fy = _fy * 0.7 + e.y * 0.3;
+    final ax = _fx.abs();
+    final ay = _fy.abs();
     var nq = _q;
     if (ay > ax + 2.5 && ay > 5) {
-      nq = e.y > 0 ? 0 : 2; // tegak / terbalik
+      nq = _fy > 0 ? 0 : 2; // tegak / terbalik
     } else if (ax > ay + 2.5 && ax > 5) {
-      nq = e.x > 0 ? 1 : 3; // atas HP ke kiri / ke kanan
+      // Android: x > 0 berarti sisi kanan HP menghadap ke atas = HP diputar
+      // berlawanan arah jarum jam (atas HP ke kiri). Gambar kamera lalu harus
+      // diputar 90 derajat BERLAWANAN jarum jam (= 3 putaran searah) agar
+      // tegak. Sebaliknya untuk x < 0.
+      nq = _fx > 0 ? 3 : 1;
     }
     if (nq != _q && mounted) setState(() => _q = nq);
   }
+
+  /// Putaran seluruh tampilan kamera (tombol, pratinjau, dll.) agar terlihat
+  /// tegak bagi pengguna, mirip Timemark. Kebalikan dari putaran gambar.
+  int get _uiTurns => (4 - _q) % 4;
 
   /// Putaran pratinjau. Pratinjau kamera depan sudah tercermin oleh plugin,
   /// jadi saat landscape perlu +180 agar cerminnya tetap kiri-kanan.
@@ -488,8 +510,10 @@ class _CameraPageState extends State<CameraPage> with WidgetsBindingObserver {
         setState(() => _screenFlash = true);
         await Future.delayed(const Duration(milliseconds: 400));
       }
-      // Jam & lokasi dibekukan tepat saat jepret.
+      // Jam, lokasi, dan arah HP dibekukan tepat saat jepret.
       final snap = _wmOn ? widget.snapshot() : null;
+      final qNow = _q;
+      final previewNow = _previewTurns;
       final xf = await c.takePicture();
       if (mounted) setState(() => _screenFlash = false);
       HapticFeedback.mediumImpact();
@@ -498,7 +522,7 @@ class _CameraPageState extends State<CameraPage> with WidgetsBindingObserver {
       final enhance = _enhance;
       final mirror = _isFront && _mirror;
       // dicermin: balik kiri-kanan lalu putar seperti pratinjau; tidak: putar biasa
-      final turns = mirror ? _previewTurns : _q;
+      final turns = mirror ? previewNow : qNow;
       if (mounted) setState(() => _pending++);
       widget
           .process(File(xf.path), snap,
@@ -767,7 +791,7 @@ class _CameraPageState extends State<CameraPage> with WidgetsBindingObserver {
     );
   }
 
-  Widget _buildPreview(bool portrait) {
+  Widget _buildPreview() {
     if (_error != null) {
       return Padding(
         padding: const EdgeInsets.all(24),
@@ -794,7 +818,9 @@ class _CameraPageState extends State<CameraPage> with WidgetsBindingObserver {
     }
     // Kotak pratinjau mengikuti arah FISIK HP (dari sensor): potret atau landscape.
     final k = _previewTurns;
-    final ar = k.isOdd ? c.value.aspectRatio : 1 / c.value.aspectRatio;
+    final a0 = c.value.aspectRatio;
+    final la = a0 >= 1 ? a0 : 1 / a0; // rasio sisi panjang / pendek (>= 1)
+    final ar = k.isOdd ? la : 1 / la;
     return AspectRatio(
       aspectRatio: ar,
       child: LayoutBuilder(
@@ -893,56 +919,78 @@ class _CameraPageState extends State<CameraPage> with WidgetsBindingObserver {
 
   @override
   Widget build(BuildContext context) {
-    final portrait = MediaQuery.of(context).orientation == Orientation.portrait;
-    final preview = _buildPreview(portrait);
-    final Widget body;
-    if (portrait) {
-      body = Column(
-        children: [
-          _toolsBar(),
-          Expanded(child: Center(child: preview)),
-          const SizedBox(height: 10),
-          _wmRow(),
-          const SizedBox(height: 14),
-          Row(
-            mainAxisAlignment: MainAxisAlignment.spaceEvenly,
-            children: [_thumb(), _shutter(), _flipBtn()],
-          ),
-          const SizedBox(height: 16),
-        ],
-      );
-    } else {
-      body = Row(
-        children: [
-          Expanded(
-            child: Stack(
-              children: [
-                Center(child: preview),
-                Positioned(
-                  top: 0,
-                  left: 0,
-                  right: 0,
-                  child: Container(color: Colors.black38, child: _toolsBar()),
+    final preview = _buildPreview();
+    // Layar HP dikunci potret; seluruh isi kamera diputar sendiri mengikuti
+    // arah HP (RotatedBox), jadi di mata pengguna tampil tegak: potret atau
+    // landscape (tombol rana di sisi kanan), seperti Timemark.
+    final content = LayoutBuilder(
+      builder: (ctx, box) {
+        final portrait = box.maxHeight >= box.maxWidth;
+        final Widget body;
+        if (portrait) {
+          body = Column(
+            children: [
+              _toolsBar(),
+              Expanded(child: Center(child: preview)),
+              const SizedBox(height: 10),
+              _wmRow(),
+              const SizedBox(height: 14),
+              Row(
+                mainAxisAlignment: MainAxisAlignment.spaceEvenly,
+                children: [_thumb(), _shutter(), _flipBtn()],
+              ),
+              const SizedBox(height: 16),
+            ],
+          );
+        } else {
+          body = Row(
+            children: [
+              Expanded(
+                child: Stack(
+                  children: [
+                    Center(child: preview),
+                    Positioned(
+                      top: 0,
+                      left: 0,
+                      right: 0,
+                      child:
+                          Container(color: Colors.black38, child: _toolsBar()),
+                    ),
+                    Positioned(left: 8, bottom: 8, child: _wmRow()),
+                  ],
                 ),
-                Positioned(left: 8, bottom: 8, child: _wmRow()),
-              ],
-            ),
-          ),
-          SizedBox(
-            width: 110,
-            child: Column(
-              mainAxisAlignment: MainAxisAlignment.spaceEvenly,
-              children: [_thumb(), _shutter(), _flipBtn()],
-            ),
-          ),
-        ],
-      );
-    }
+              ),
+              SizedBox(
+                width: 110,
+                child: Column(
+                  mainAxisAlignment: MainAxisAlignment.spaceEvenly,
+                  children: [_thumb(), _shutter(), _flipBtn()],
+                ),
+              ),
+            ],
+          );
+        }
+        return Stack(
+          children: [
+            Positioned.fill(child: body),
+            if (_msg != null)
+              Positioned(
+                left: 0,
+                right: 0,
+                bottom: portrait ? 110 : 56,
+                child: IgnorePointer(child: Center(child: _badge(_msg!))),
+              ),
+          ],
+        );
+      },
+    );
     return Scaffold(
       backgroundColor: Colors.black,
       body: Stack(
         children: [
-          SafeArea(child: body),
+          SafeArea(
+            child: RotatedBox(quarterTurns: _uiTurns, child: content),
+          ),
           if (_screenFlash)
             const Positioned.fill(
               child: IgnorePointer(child: ColoredBox(color: Colors.white)),
