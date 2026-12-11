@@ -40,9 +40,14 @@ jobs:
           if 'xmlns:tools' not in s:
               s = s.replace('<manifest ', '<manifest xmlns:tools="http://schemas.android.com/tools" ', 1)
           s = s.replace('<application', perms + '    <application android:largeHeap="true"', 1)
-          s = re.sub(r'android:label="[^"]*"', 'android:label="Watermark Foto"', s, count=1)
+          s = re.sub(r'android:label="[^"]*"', 'android:label="WM Mark"', s, count=1)
           open(p, 'w', encoding='utf-8').write(s)
           PY
+      - name: Pasang ikon WM Mark
+        run: |
+          rm -f android/app/src/main/res/mipmap-*/ic_launcher*.png
+          rm -rf android/app/src/main/res/mipmap-anydpi-v26
+          cp -r android_res/. android/app/src/main/res/
       - run: flutter pub get
       - run: flutter build apk --release
       - uses: actions/upload-artifact@v4
