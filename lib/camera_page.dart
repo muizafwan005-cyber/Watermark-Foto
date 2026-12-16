@@ -329,10 +329,14 @@ class _CameraPageState extends State<CameraPage> with WidgetsBindingObserver {
   /// tegak bagi pengguna, mirip Timemark. Kebalikan dari putaran gambar.
   int get _uiTurns => (4 - _q) % 4;
 
-  /// Putaran pratinjau. Pratinjau kamera depan sudah tercermin oleh plugin,
-  /// jadi saat landscape perlu +180 agar cerminnya tetap kiri-kanan.
-  int get _previewTurns =>
-      (_isFront && _q.isOdd) ? (_q + 2) % 4 : _q;
+  /// Putaran pratinjau di layar. Pratinjau (belakang maupun depan yang sudah
+  /// dicerminkan plugin) selaras dengan layar HP, jadi putarannya sama: _q.
+  int get _previewTurns => _q;
+
+  /// Putaran untuk FOTO ASLI kamera depan yang TIDAK dicerminkan. Piksel foto
+  /// depan terbalik kiri-kanan terhadap layar, sehingga saat landscape
+  /// (q ganjil) arah putarnya berlawanan: +180 derajat dari _q.
+  int _rawTurns(int q) => (_isFront && q.isOdd) ? (q + 2) % 4 : q;
 
   /// Titik pada layar (0..1, sudah tegak) -> titik pada pratinjau asli.
   Offset _toSensorPoint(Offset n, int k) {
@@ -513,7 +517,6 @@ class _CameraPageState extends State<CameraPage> with WidgetsBindingObserver {
       // Jam, lokasi, dan arah HP dibekukan tepat saat jepret.
       final snap = _wmOn ? widget.snapshot() : null;
       final qNow = _q;
-      final previewNow = _previewTurns;
       final xf = await c.takePicture();
       if (mounted) setState(() => _screenFlash = false);
       HapticFeedback.mediumImpact();
@@ -521,8 +524,9 @@ class _CameraPageState extends State<CameraPage> with WidgetsBindingObserver {
       final night = _night;
       final enhance = _enhance;
       final mirror = _isFront && _mirror;
-      // dicermin: balik kiri-kanan lalu putar seperti pratinjau; tidak: putar biasa
-      final turns = mirror ? previewNow : qNow;
+      // dicermin: balik kiri-kanan lalu putar seperti pratinjau (qNow);
+      // tidak dicermin: foto asli depan diputar dengan _rawTurns.
+      final turns = mirror ? qNow : _rawTurns(qNow);
       if (mounted) setState(() => _pending++);
       widget
           .process(File(xf.path), snap,
